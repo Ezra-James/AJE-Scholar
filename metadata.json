@@ -1,0 +1,6 @@
+{
+  "name": "Lumina Scholar",
+  "description": "SDG 4 Quality Education study companion: upload any PDF to generate structured ready-made notes, difficulty-calibrated abstract practice exams, and exact-answer identification drills.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
