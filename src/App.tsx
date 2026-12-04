@@ -6,8 +6,8 @@ import { NotesView } from './components/NotesView';
 import { PracticeExamView } from './components/PracticeExamView';
 import type { StudyDocument, StudySessionAttempt } from './types/study';
 
-const STORAGE_DOCS_KEY = 'lumina_scholar_docs_v1';
-const STORAGE_ATTEMPTS_KEY = 'lumina_scholar_attempts_v1';
+const STORAGE_DOCS_KEY = 'aje_scholar_docs_v1';
+const STORAGE_ATTEMPTS_KEY = 'aje_scholar_attempts_v1';
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
