@@ -5,6 +5,11 @@ import { UploadStage } from './components/UploadStage';
 import { NotesView } from './components/NotesView';
 import { PracticeExamView } from './components/PracticeExamView';
 import type { StudyDocument, StudySessionAttempt } from './types/study';
+import {
+  extractPdfTextFromFile,
+  FetchHttpError,
+  safeParseJsonResponse,
+} from './utils/pdfClient';
 
 const STORAGE_DOCS_KEY = 'aje_scholar_docs_v1';
 const STORAGE_ATTEMPTS_KEY = 'aje_scholar_attempts_v1';
@@ -66,28 +71,63 @@ export default function App() {
     }
   }, [attempts]);
 
-  const handleAnalyzeRequest = async (payload: {
+  const postAnalyzePayload = async (payload: {
     pdfBase64?: string;
+    extractedText?: string;
     fileName?: string;
     useSampleSdg4?: boolean;
-  }) => {
+  }): Promise<StudyDocument> => {
+    const res = await fetch('/api/study/analyze-pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await safeParseJsonResponse<{ document: StudyDocument }>(
+      res,
+      'Failed to analyze PDF document.'
+    );
+    return data.document;
+  };
+
+  const applyAnalyzedDocument = (doc: StudyDocument) => {
+    setActiveDoc(doc);
+    setRecentDocuments((prev) => [doc, ...prev.filter((d) => d.id !== doc.id)].slice(0, 8));
+    setActiveView((current) => (current === 'upload' ? 'notes' : current));
+  };
+
+  const handleUploadPdf = async (file: File) => {
     setIsAnalyzing(true);
     setAnalysisError(null);
 
     try {
-      const res = await fetch('/api/study/analyze-pdf', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to analyze PDF document.');
+      const dataUrl = await readFileAsDataUrl(file);
+      try {
+        const doc = await postAnalyzePayload({
+          pdfBase64: dataUrl,
+          fileName: file.name,
+        });
+        applyAnalyzedDocument(doc);
+      } catch (err) {
+        const isPayloadTooLarge =
+          (err instanceof FetchHttpError && err.status === 413) ||
+          (file.size > 3 * 1024 * 1024 && err instanceof TypeError);
+
+        if (isPayloadTooLarge) {
+          const extractedText = await extractPdfTextFromFile(file);
+          if (!extractedText) {
+            throw new Error(
+              'This PDF exceeds Vercel’s 4.5 MB upload limit and has no selectable text (likely scanned images). Please compress it under 3 MB or run OCR first.'
+            );
+          }
+          const doc = await postAnalyzePayload({
+            extractedText,
+            fileName: file.name,
+          });
+          applyAnalyzedDocument(doc);
+        } else {
+          throw err;
+        }
       }
-      const doc = data.document as StudyDocument;
-      setActiveDoc(doc);
-      setRecentDocuments((prev) => [doc, ...prev.filter((d) => d.id !== doc.id)].slice(0, 8));
-      setActiveView((current) => (current === 'upload' ? 'notes' : current));
     } catch (err) {
       setAnalysisError(err instanceof Error ? err.message : 'Unable to process the document.');
     } finally {
@@ -95,20 +135,17 @@ export default function App() {
     }
   };
 
-  const handleUploadPdf = async (file: File) => {
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
-      await handleAnalyzeRequest({
-        pdfBase64: dataUrl,
-        fileName: file.name,
-      });
-    } catch (err) {
-      setAnalysisError(err instanceof Error ? err.message : 'Failed to read PDF file.');
-    }
-  };
-
   const handleLoadSampleSdg4 = async () => {
-    await handleAnalyzeRequest({ useSampleSdg4: true });
+    setIsAnalyzing(true);
+    setAnalysisError(null);
+    try {
+      const doc = await postAnalyzePayload({ useSampleSdg4: true });
+      applyAnalyzedDocument(doc);
+    } catch (err) {
+      setAnalysisError(err instanceof Error ? err.message : 'Unable to load sample brief.');
+    } finally {
+      setIsAnalyzing(false);
+    }
   };
 
   const handleDeleteRecent = (docId: string) => {

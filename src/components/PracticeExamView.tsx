@@ -17,6 +17,7 @@ import type {
   StudyDocument,
   StudySessionAttempt,
 } from '../types/study';
+import { safeParseJsonResponse } from '../utils/pdfClient';
 
 interface PracticeExamViewProps {
   document: StudyDocument;
@@ -155,10 +156,10 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
           focusSectionId: focusSectionId || undefined,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not generate practice exam.');
-      }
+      const data = await safeParseJsonResponse<{ items?: ExamItem[] }>(
+        res,
+        'Could not generate practice exam.'
+      );
       if (!Array.isArray(data.items) || data.items.length === 0) {
         throw new Error('No exam questions were returned. Please try again.');
       }
@@ -193,10 +194,10 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
         userAnswer: answerText,
       }),
     });
-    const result: IdentificationCheckResult & { error?: string } = await res.json();
-    if (!res.ok) {
-      throw new Error(result.error || 'Failed to grade identification answer.');
-    }
+    const result = await safeParseJsonResponse<IdentificationCheckResult>(
+      res,
+      'Failed to grade identification answer.'
+    );
     return { userAnswer: answerText, usedHint, result };
   };
 
