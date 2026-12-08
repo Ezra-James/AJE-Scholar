@@ -26,6 +26,7 @@ export interface FormulaOrFramework {
 export interface StudyDocument {
   id: string;
   fileName: string;
+  fileHash?: string;
   title: string;
   subjectArea: string;
   sdg4Relevance: string;

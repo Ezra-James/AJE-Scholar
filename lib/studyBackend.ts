@@ -9,15 +9,44 @@ import type {
   StudyDocument,
 } from '../src/types/study.ts';
 
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_MB } from '../src/constants/upload.ts';
+
 const MODEL_NAME = 'gemini-4-hydrogen';
-export const MAX_PDF_BASE64_BYTES = 28 * 1024 * 1024; // ~20MB binary PDF
 const MAX_EXTRACTED_TEXT_CHARS = 350_000;
+const MAX_CONCURRENT_GEMINI_CALLS = 2;
+const MAX_RETRY_ATTEMPTS = 3;
+const MAX_TOTAL_RETRY_WAIT_MS = 20_000;
 
 export class ApiHttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  retryAfterSeconds?: number;
+  constructor(status: number, message: string, retryAfterSeconds?: number) {
     super(message);
     this.status = status;
+    if (retryAfterSeconds !== undefined) {
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
+  }
+}
+
+let activeGeminiCalls = 0;
+const geminiWaitQueue: Array<() => void> = [];
+
+async function runWithGeminiLimit<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeGeminiCalls >= MAX_CONCURRENT_GEMINI_CALLS) {
+    await new Promise<void>((resolve) => {
+      geminiWaitQueue.push(resolve);
+    });
+  }
+  activeGeminiCalls += 1;
+  try {
+    return await fn();
+  } finally {
+    activeGeminiCalls -= 1;
+    const next = geminiWaitQueue.shift();
+    if (next) {
+      next();
+    }
   }
 }
 
@@ -55,28 +84,181 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      lastError = err;
-      const status = (err as { status?: number })?.status;
-      if (attempt < maxRetries && (status === 429 || status === 503 || status === 500)) {
-        const delayMs = 600 * Math.pow(2, attempt);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-        continue;
-      }
-      throw err;
+function parseDurationValueToMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw * 1000);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(ms|s)?$/i);
+    if (!match) return null;
+    const val = Number(match[1]);
+    if (!Number.isFinite(val) || val <= 0) return null;
+    return match[2]?.toLowerCase() === 'ms' ? Math.round(val) : Math.round(val * 1000);
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { seconds?: number | string; nanos?: number };
+    const secs = Number(obj.seconds ?? 0);
+    const nanos = Number(obj.nanos ?? 0);
+    const ms = secs * 1000 + nanos / 1_000_000;
+    if (Number.isFinite(ms) && ms > 0) {
+      return Math.round(ms);
     }
   }
-  throw lastError;
+  return null;
 }
 
-export function formatApiError(err: unknown): { status: number; message: string } {
+function extractRetryDelayMs(err: unknown): number | null {
+  const errObj = err as {
+    details?: unknown;
+    error?: { details?: unknown; message?: string };
+    response?: { data?: { error?: { details?: unknown } } };
+    message?: string;
+  };
+
+  const candidateDetails = [
+    errObj?.details,
+    errObj?.error?.details,
+    errObj?.response?.data?.error?.details,
+  ];
+
+  for (const detailsList of candidateDetails) {
+    if (!Array.isArray(detailsList)) continue;
+    for (const entry of detailsList) {
+      if (!entry || typeof entry !== 'object') continue;
+      const item = entry as { '@type'?: unknown; retryDelay?: unknown };
+      const typeStr = typeof item['@type'] === 'string' ? item['@type'] : '';
+      if (typeStr.includes('RetryInfo') || 'retryDelay' in item) {
+        const parsed = parseDurationValueToMs(item.retryDelay);
+        if (parsed !== null) return parsed;
+      }
+    }
+  }
+
+  const messages = [errObj?.message, errObj?.error?.message].filter(
+    (m): m is string => typeof m === 'string' && m.length > 0
+  );
+
+  for (const msg of messages) {
+    const jsonRetryMatch = msg.match(/"retryDelay"\s*:\s*"([^"]+)"/i);
+    if (jsonRetryMatch) {
+      const parsed = parseDurationValueToMs(jsonRetryMatch[1]);
+      if (parsed !== null) return parsed;
+    }
+
+    const textRetryMatch = msg.match(
+      /retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?)?/i
+    );
+    if (textRetryMatch) {
+      const val = Number(textRetryMatch[1]);
+      const unit = (textRetryMatch[2] || 's').toLowerCase();
+      if (Number.isFinite(val) && val > 0) {
+        return unit.startsWith('ms') ? Math.round(val) : Math.round(val * 1000);
+      }
+    }
+  }
+
+  return null;
+}
+
+function extractHttpStatus(err: unknown): number | undefined {
+  const errObj = err as { status?: unknown; code?: unknown; message?: string };
+  if (typeof errObj?.status === 'number') return errObj.status;
+  if (typeof errObj?.code === 'number') return errObj.code;
+
+  if (typeof errObj?.message === 'string') {
+    if (errObj.message.includes('RESOURCE_EXHAUSTED') || errObj.message.includes('429')) {
+      return 429;
+    }
+    const codeMatch = errObj.message.match(/"code"\s*:\s*(\d{3})/);
+    if (codeMatch) {
+      const code = Number(codeMatch[1]);
+      if (Number.isFinite(code)) return code;
+    }
+  }
+  return undefined;
+}
+
+async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+  let totalWaitedMs = 0;
+
+  for (let attempt = 0; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+    try {
+      return await runWithGeminiLimit(fn);
+    } catch (err: unknown) {
+      const status = extractHttpStatus(err);
+      const isRetryable = status === 429 || status === 500 || status === 503;
+
+      if (!isRetryable) {
+        throw err;
+      }
+
+      const parsedDelayMs = extractRetryDelayMs(err);
+
+      if (attempt >= MAX_RETRY_ATTEMPTS) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((parsedDelayMs ?? 15_000) / 1000)
+        );
+        throw new ApiHttpError(
+          429,
+          `Gemini rate limit reached. Please wait ${retryAfterSeconds}s and try again.`,
+          retryAfterSeconds
+        );
+      }
+
+      const remainingBudgetMs = MAX_TOTAL_RETRY_WAIT_MS - totalWaitedMs;
+      if (remainingBudgetMs <= 0) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((parsedDelayMs ?? 15_000) / 1000)
+        );
+        throw new ApiHttpError(
+          429,
+          `Gemini rate limit reached. Please wait ${retryAfterSeconds}s and try again.`,
+          retryAfterSeconds
+        );
+      }
+
+      if (parsedDelayMs !== null && parsedDelayMs > remainingBudgetMs) {
+        const retryAfterSeconds = Math.max(1, Math.ceil(parsedDelayMs / 1000));
+        throw new ApiHttpError(
+          429,
+          `Gemini rate limit reached. Please wait ${retryAfterSeconds}s and try again.`,
+          retryAfterSeconds
+        );
+      }
+
+      const baseDelayMs =
+        parsedDelayMs !== null && parsedDelayMs > 0
+          ? parsedDelayMs
+          : 800 * Math.pow(2, attempt);
+      const jitterMs = Math.floor(Math.random() * 450);
+      const waitMs = Math.min(remainingBudgetMs, baseDelayMs + jitterMs);
+
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      totalWaitedMs += waitMs;
+    }
+  }
+
+  throw new ApiHttpError(
+    429,
+    'Gemini rate limit reached. Please wait and try again.',
+    15
+  );
+}
+
+export function formatApiError(err: unknown): {
+  status: number;
+  message: string;
+  retryAfterSeconds?: number;
+} {
   if (err instanceof ApiHttpError) {
-    return { status: err.status, message: err.message };
+    return {
+      status: err.status,
+      message: err.message,
+      retryAfterSeconds: err.retryAfterSeconds,
+    };
   }
   if (err instanceof Error && err.message === 'MISSING_API_KEY') {
     return {
@@ -86,7 +268,7 @@ export function formatApiError(err: unknown): { status: number; message: string 
     };
   }
   const apiErr = err as { status?: number; message?: string };
-  const status = typeof apiErr?.status === 'number' ? apiErr.status : 500;
+  const status = extractHttpStatus(err) ?? (typeof apiErr?.status === 'number' ? apiErr.status : 500);
   const rawMessage = apiErr?.message || 'Unexpected error communicating with the AI service.';
 
   if (status === 403 || rawMessage.includes('PERMISSION_DENIED') || rawMessage.includes('API_KEY_INVALID')) {
@@ -96,9 +278,12 @@ export function formatApiError(err: unknown): { status: number; message: string 
     };
   }
   if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+    const parsedDelayMs = extractRetryDelayMs(err);
+    const retryAfterSeconds = Math.max(1, Math.ceil((parsedDelayMs ?? 15_000) / 1000));
     return {
       status: 429,
-      message: 'Rate limit reached while processing the document. Please wait a moment and try again.',
+      message: `Rate limit reached while contacting Gemini. Please wait ${retryAfterSeconds}s and try again.`,
+      retryAfterSeconds,
     };
   }
   return { status, message: rawMessage };
@@ -170,8 +355,15 @@ export async function analyzePdfStudyNotes(input: {
       throw new ApiHttpError(400, 'A PDF file payload is required.');
     }
     const cleanBase64 = pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64;
-    if (!cleanBase64 || cleanBase64.length > MAX_PDF_BASE64_BYTES) {
-      throw new ApiHttpError(400, 'PDF file is empty or exceeds the 20MB size limit.');
+    if (!cleanBase64) {
+      throw new ApiHttpError(400, 'PDF file payload is empty.');
+    }
+    const decodedBytes = Buffer.byteLength(cleanBase64, 'base64');
+    if (decodedBytes > MAX_UPLOAD_BYTES) {
+      throw new ApiHttpError(
+        413,
+        `This PDF is too large for the hosted version (max ${MAX_UPLOAD_MB} MB).`
+      );
     }
     // Check PDF magic bytes (%PDF in base64 starts with JVBER)
     if (!cleanBase64.startsWith('JVBER')) {
@@ -522,14 +714,14 @@ export async function generatePracticeExamItems(input: {
 
   const mcqCount = Math.ceil(parsedCount / 2);
   const idCount = parsedCount - mcqCount;
-  const [mcqItems, idItems] = await Promise.all([
+  const mcqItems =
     mcqCount > 0
-      ? generateMcqBatch(ai, studyDocument, difficulty, mcqCount, focusSectionId)
-      : Promise.resolve([]),
+      ? await generateMcqBatch(ai, studyDocument, difficulty, mcqCount, focusSectionId)
+      : [];
+  const idItems =
     idCount > 0
-      ? generateIdentificationBatch(ai, studyDocument, difficulty, idCount, focusSectionId)
-      : Promise.resolve([]),
-  ]);
+      ? await generateIdentificationBatch(ai, studyDocument, difficulty, idCount, focusSectionId)
+      : [];
 
   const maxLen = Math.max(mcqItems.length, idItems.length);
   for (let i = 0; i < maxLen; i++) {

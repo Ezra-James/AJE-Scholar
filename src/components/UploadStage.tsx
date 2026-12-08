@@ -1,9 +1,11 @@
 import React, { useRef, useState } from 'react';
 import { FileUp, BookOpen, ArrowRight, Trash2, AlertCircle, Loader2 } from 'lucide-react';
 import type { StudyDocument } from '../types/study';
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_MB } from '../constants/upload';
 
 interface UploadStageProps {
   isAnalyzing: boolean;
+  cooldownSeconds?: number;
   errorMessage: string | null;
   recentDocuments: StudyDocument[];
   onUploadPdf: (file: File) => void;
@@ -12,10 +14,9 @@ interface UploadStageProps {
   onDeleteRecentDocument: (docId: string) => void;
 }
 
-const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
-
 export const UploadStage: React.FC<UploadStageProps> = ({
   isAnalyzing,
+  cooldownSeconds = 0,
   errorMessage,
   recentDocuments,
   onUploadPdf,
@@ -28,17 +29,19 @@ export const UploadStage: React.FC<UploadStageProps> = ({
   const [localError, setLocalError] = useState<string | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
+  const isLocked = isAnalyzing || cooldownSeconds > 0;
+
   const handleSelectedFile = (file: File | undefined | null) => {
     setLocalError(null);
-    if (!file) return;
+    if (!file || isLocked) return;
 
     const isPdfType = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
     if (!isPdfType) {
       setLocalError('Please choose a valid .pdf document.');
       return;
     }
-    if (file.size > MAX_FILE_SIZE_BYTES) {
-      setLocalError('PDF file exceeds the 20 MB limit. Please upload a smaller document.');
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setLocalError(`This PDF is too large for the hosted version (max ${MAX_UPLOAD_MB} MB)`);
       return;
     }
     onUploadPdf(file);
@@ -47,11 +50,15 @@ export const UploadStage: React.FC<UploadStageProps> = ({
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    if (isAnalyzing) return;
+    if (isLocked) return;
     handleSelectedFile(e.dataTransfer.files?.[0]);
   };
 
-  const displayedError = localError || errorMessage;
+  const rawDisplayedError = localError || errorMessage;
+  const displayedError =
+    cooldownSeconds > 0
+      ? `${rawDisplayedError || 'Rate limit reached.'} Try again in ${cooldownSeconds}s.`
+      : rawDisplayedError;
 
   return (
     <div className="max-w-[1280px] mx-auto px-4 sm:px-8 py-10 lg:py-14 space-y-14">
@@ -77,7 +84,7 @@ export const UploadStage: React.FC<UploadStageProps> = ({
             <div
               onDragOver={(e) => {
                 e.preventDefault();
-                if (!isAnalyzing) setIsDragging(true);
+                if (!isLocked) setIsDragging(true);
               }}
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleDrop}
@@ -92,7 +99,7 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                 type="file"
                 accept="application/pdf,.pdf"
                 className="sr-only"
-                disabled={isAnalyzing}
+                disabled={isLocked}
                 onChange={(e) => {
                   handleSelectedFile(e.target.files?.[0]);
                   e.target.value = '';
@@ -119,15 +126,16 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                       <span>Drop a PDF file here, or browse from your device</span>
                     </div>
                     <p className="text-sm text-slate-500">
-                      Supports lecture notes, research papers, and study guides up to 20 MB.
+                      Supports lecture notes, research papers, and study guides up to {MAX_UPLOAD_MB} MB.
                     </p>
                   </div>
                   <button
                     type="button"
+                    disabled={isLocked}
                     onClick={() => fileInputRef.current?.click()}
-                    className="px-5 py-2.5 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-slate-900"
+                    className="px-5 py-2.5 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-slate-900"
                   >
-                    Choose PDF File
+                    {cooldownSeconds > 0 ? `Wait ${cooldownSeconds}s` : 'Choose PDF File'}
                   </button>
                 </div>
               )}
@@ -146,12 +154,16 @@ export const UploadStage: React.FC<UploadStageProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
               <button
                 type="button"
-                disabled={isAnalyzing}
+                disabled={isLocked}
                 onClick={onLoadSampleSdg4}
-                className="inline-flex items-center gap-2 text-sm font-semibold text-[#0F4C81] hover:text-[#0284C7] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-2 text-sm font-semibold text-[#0F4C81] hover:text-[#0284C7] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
               >
                 <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Try the Sample SDG 4 Quality Education Policy Brief</span>
+                <span>
+                  {cooldownSeconds > 0
+                    ? `Try the Sample SDG 4 Policy Brief (wait ${cooldownSeconds}s)`
+                    : 'Try the Sample SDG 4 Quality Education Policy Brief'}
+                </span>
                 <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
               </button>
               <span className="text-xs text-slate-500 tabular-nums">

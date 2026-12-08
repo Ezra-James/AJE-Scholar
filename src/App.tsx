@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
-import { FileUp, BookOpen, ArrowRight, Loader2 } from 'lucide-react';
+import { FileUp, BookOpen, ArrowRight, Loader2, AlertCircle } from 'lucide-react';
 import { TopBar, type ActiveView } from './components/TopBar';
 import { UploadStage } from './components/UploadStage';
 import { NotesView } from './components/NotesView';
 import { PracticeExamView } from './components/PracticeExamView';
 import type { StudyDocument, StudySessionAttempt } from './types/study';
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_MB } from './constants/upload';
 import {
-  extractPdfTextFromFile,
+  computeFileSha256,
   FetchHttpError,
   safeParseJsonResponse,
 } from './utils/pdfClient';
@@ -54,6 +55,20 @@ export default function App() {
   );
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+
+  const startCooldown = (seconds: number) => {
+    const clean = Math.max(1, Math.ceil(seconds));
+    setCooldownSeconds((prev) => Math.max(prev, clean));
+  };
+
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const timer = window.setTimeout(() => {
+      setCooldownSeconds((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [cooldownSeconds]);
 
   useEffect(() => {
     try {
@@ -73,7 +88,6 @@ export default function App() {
 
   const postAnalyzePayload = async (payload: {
     pdfBase64?: string;
-    extractedText?: string;
     fileName?: string;
     useSampleSdg4?: boolean;
   }): Promise<StudyDocument> => {
@@ -96,39 +110,34 @@ export default function App() {
   };
 
   const handleUploadPdf = async (file: File) => {
-    setIsAnalyzing(true);
+    if (isAnalyzing || cooldownSeconds > 0) return;
     setAnalysisError(null);
 
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
-      try {
-        const doc = await postAnalyzePayload({
-          pdfBase64: dataUrl,
-          fileName: file.name,
-        });
-        applyAnalyzedDocument(doc);
-      } catch (err) {
-        const isPayloadTooLarge =
-          (err instanceof FetchHttpError && err.status === 413) ||
-          (file.size > 3 * 1024 * 1024 && err instanceof TypeError);
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setAnalysisError(`This PDF is too large for the hosted version (max ${MAX_UPLOAD_MB} MB)`);
+      return;
+    }
 
-        if (isPayloadTooLarge) {
-          const extractedText = await extractPdfTextFromFile(file);
-          if (!extractedText) {
-            throw new Error(
-              'This PDF exceeds Vercel’s 4.5 MB upload limit and has no selectable text (likely scanned images). Please compress it under 3 MB or run OCR first.'
-            );
-          }
-          const doc = await postAnalyzePayload({
-            extractedText,
-            fileName: file.name,
-          });
-          applyAnalyzedDocument(doc);
-        } else {
-          throw err;
-        }
+    setIsAnalyzing(true);
+    try {
+      const fileHash = await computeFileSha256(file);
+      const existingDoc = recentDocuments.find((doc) => doc.fileHash === fileHash);
+      if (existingDoc) {
+        applyAnalyzedDocument(existingDoc);
+        setActiveView('notes');
+        return;
       }
+
+      const dataUrl = await readFileAsDataUrl(file);
+      const doc = await postAnalyzePayload({
+        pdfBase64: dataUrl,
+        fileName: file.name,
+      });
+      applyAnalyzedDocument({ ...doc, fileHash });
     } catch (err) {
+      if (err instanceof FetchHttpError && err.status === 429) {
+        startCooldown(err.retryAfterSeconds ?? 15);
+      }
       setAnalysisError(err instanceof Error ? err.message : 'Unable to process the document.');
     } finally {
       setIsAnalyzing(false);
@@ -136,12 +145,16 @@ export default function App() {
   };
 
   const handleLoadSampleSdg4 = async () => {
+    if (isAnalyzing || cooldownSeconds > 0) return;
     setIsAnalyzing(true);
     setAnalysisError(null);
     try {
       const doc = await postAnalyzePayload({ useSampleSdg4: true });
       applyAnalyzedDocument(doc);
     } catch (err) {
+      if (err instanceof FetchHttpError && err.status === 429) {
+        startCooldown(err.retryAfterSeconds ?? 15);
+      }
       setAnalysisError(err instanceof Error ? err.message : 'Unable to load sample brief.');
     } finally {
       setIsAnalyzing(false);
@@ -191,9 +204,9 @@ export default function App() {
 
           <button
             type="button"
-            disabled={isAnalyzing}
+            disabled={isAnalyzing || cooldownSeconds > 0}
             onClick={handleLoadSampleSdg4}
-            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
           >
             {isAnalyzing ? (
               <>
@@ -203,12 +216,30 @@ export default function App() {
             ) : (
               <>
                 <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Load Sample SDG 4 Brief</span>
+                <span>
+                  {cooldownSeconds > 0
+                    ? `Load Sample SDG 4 Brief (${cooldownSeconds}s)`
+                    : 'Load Sample SDG 4 Brief'}
+                </span>
                 <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
               </>
             )}
           </button>
         </div>
+
+        {(analysisError || cooldownSeconds > 0) && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800"
+          >
+            <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-[#C5192D]" aria-hidden="true" />
+            <span>
+              {cooldownSeconds > 0
+                ? `${analysisError || 'Rate limit reached.'} Try again in ${cooldownSeconds}s.`
+                : analysisError}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -226,6 +257,7 @@ export default function App() {
         {activeView === 'upload' && (
           <UploadStage
             isAnalyzing={isAnalyzing}
+            cooldownSeconds={cooldownSeconds}
             errorMessage={analysisError}
             recentDocuments={recentDocuments}
             onUploadPdf={handleUploadPdf}
@@ -254,6 +286,8 @@ export default function App() {
             <PracticeExamView
               key={activeDoc.id}
               document={activeDoc}
+              cooldownSeconds={cooldownSeconds}
+              onStartCooldown={startCooldown}
               onRecordAttempt={handleRecordAttempt}
             />
           ) : (

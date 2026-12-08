@@ -17,10 +17,12 @@ import type {
   StudyDocument,
   StudySessionAttempt,
 } from '../types/study';
-import { safeParseJsonResponse } from '../utils/pdfClient';
+import { FetchHttpError, safeParseJsonResponse } from '../utils/pdfClient';
 
 interface PracticeExamViewProps {
   document: StudyDocument;
+  cooldownSeconds?: number;
+  onStartCooldown?: (seconds: number) => void;
   onRecordAttempt: (attempt: StudySessionAttempt) => void;
 }
 
@@ -71,6 +73,8 @@ const DIFFICULTY_META: Record<
 
 export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
   document,
+  cooldownSeconds = 0,
+  onStartCooldown,
   onRecordAttempt,
 }) => {
   const [format, setFormat] = useState<ExamFormat>('mcq');
@@ -136,6 +140,10 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
       return;
     }
 
+    if (isGenerating || cooldownSeconds > 0) {
+      return;
+    }
+
     if (!isCountValid) {
       setError('Please enter a question count between 1 and 30.');
       return;
@@ -165,6 +173,9 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
       }
       setItems(data.items);
     } catch (err) {
+      if (err instanceof FetchHttpError && err.status === 429) {
+        onStartCooldown?.(err.retryAfterSeconds ?? 15);
+      }
       setError(err instanceof Error ? err.message : 'Failed to generate exam.');
     } finally {
       setIsGenerating(false);
@@ -203,7 +214,14 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
 
   const handleCheckCurrentIdentification = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentItem || currentItem.type !== 'identification' || idGraded[currentItem.id] || isCheckingId) {
+    if (
+      !currentItem ||
+      currentItem.type !== 'identification' ||
+      idGraded[currentItem.id] ||
+      isCheckingId ||
+      isSubmittingEnd ||
+      cooldownSeconds > 0
+    ) {
       return;
     }
     const trimmed = (idInputs[currentItem.id] ?? '').trim();
@@ -222,6 +240,9 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
       );
       setIdGraded((prev) => ({ ...prev, [currentItem.id]: gradedEntry }));
     } catch (err) {
+      if (err instanceof FetchHttpError && err.status === 429) {
+        onStartCooldown?.(err.retryAfterSeconds ?? 15);
+      }
       setError(err instanceof Error ? err.message : 'Could not verify your answer.');
     } finally {
       setIsCheckingId(false);
@@ -229,47 +250,48 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
   };
 
   const handleFinishExam = async () => {
+    if (isSubmittingEnd || isCheckingId) return;
     setError(null);
     const ungradedIdItems = items.filter(
       (item): item is Extract<ExamItem, { type: 'identification' }> =>
         item.type === 'identification' && !idGraded[item.id]
     );
+    if (ungradedIdItems.length > 0 && cooldownSeconds > 0) {
+      return;
+    }
 
-    let updatedIdGraded = { ...idGraded };
+    const updatedIdGraded = { ...idGraded };
 
     if (ungradedIdItems.length > 0) {
       setIsSubmittingEnd(true);
       try {
-        const results = await Promise.all(
-          ungradedIdItems.map(async (item) => {
-            const rawText = (idInputs[item.id] ?? '').trim();
-            if (!rawText) {
-              return {
-                id: item.id,
-                entry: {
-                  userAnswer: '',
-                  usedHint: Boolean(idHintsOpen[item.id]),
-                  result: {
-                    isCorrect: false,
-                    matchType: 'incorrect' as const,
-                    feedback: 'No answer was entered.',
-                  },
-                },
-              };
-            }
+        for (const item of ungradedIdItems) {
+          const rawText = (idInputs[item.id] ?? '').trim();
+          if (!rawText) {
+            updatedIdGraded[item.id] = {
+              userAnswer: '',
+              usedHint: Boolean(idHintsOpen[item.id]),
+              result: {
+                isCorrect: false,
+                matchType: 'incorrect',
+                feedback: 'No answer was entered.',
+              },
+            };
+          } else {
             const entry = await verifySingleIdentification(
               item,
               rawText,
               Boolean(idHintsOpen[item.id])
             );
-            return { id: item.id, entry };
-          })
-        );
-        for (const r of results) {
-          updatedIdGraded[r.id] = r.entry;
+            updatedIdGraded[item.id] = entry;
+          }
         }
         setIdGraded(updatedIdGraded);
       } catch (err) {
+        setIdGraded(updatedIdGraded);
+        if (err instanceof FetchHttpError && err.status === 429) {
+          onStartCooldown?.(err.retryAfterSeconds ?? 15);
+        }
         setError(err instanceof Error ? err.message : 'Could not verify identification answers.');
         setIsSubmittingEnd(false);
         return;
@@ -333,6 +355,11 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
     const secs = totalSec % 60;
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   };
+
+  const displayedError =
+    cooldownSeconds > 0
+      ? `${error || 'Rate limit reached.'} Try again in ${cooldownSeconds}s.`
+      : error;
 
   // Configuration Deck
   if (items.length === 0) {
@@ -465,13 +492,13 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
             </div>
           </div>
 
-          {error && (
+          {displayedError && (
             <div
               role="alert"
               className="flex items-start gap-2.5 p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800"
             >
               <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-[#C5192D]" aria-hidden="true" />
-              <span>{error}</span>
+              <span>{displayedError}</span>
             </div>
           )}
 
@@ -482,15 +509,17 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
             </p>
             <button
               type="button"
-              disabled={isGenerating}
+              disabled={isGenerating || cooldownSeconds > 0}
               onClick={() => handleGenerate()}
-              className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold text-white bg-[#C5192D] hover:bg-[#A61324] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold text-white bg-[#C5192D] hover:bg-[#A61324] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {isGenerating ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                   <span>Generating Exam...</span>
                 </>
+              ) : cooldownSeconds > 0 ? (
+                <span>Wait {cooldownSeconds}s</span>
               ) : (
                 <>
                   <span>Generate Practice Exam</span>
@@ -557,11 +586,16 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
               {nextTier && (
                 <button
                   type="button"
+                  disabled={isGenerating || cooldownSeconds > 0}
                   onClick={() => handleGenerate(nextTier)}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-[#C5192D] hover:bg-[#A61324] rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-[#C5192D] hover:bg-[#A61324] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <TrendingUp className="w-4 h-4" aria-hidden="true" />
-                  <span>Escalate to {DIFFICULTY_META[nextTier].label}</span>
+                  <span>
+                    {cooldownSeconds > 0
+                      ? `Wait ${cooldownSeconds}s`
+                      : `Escalate to ${DIFFICULTY_META[nextTier].label}`}
+                  </span>
                 </button>
               )}
             </div>
@@ -886,10 +920,19 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
                       {immediateFeedback && !currentGraded && (
                         <button
                           type="submit"
-                          disabled={isCheckingId || !currentInput.trim()}
+                          disabled={
+                            isCheckingId ||
+                            isSubmittingEnd ||
+                            cooldownSeconds > 0 ||
+                            !currentInput.trim()
+                          }
                           className="min-h-[48px] px-6 py-3 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
                         >
-                          {isCheckingId ? 'Verifying...' : 'Check Answer'}
+                          {isCheckingId
+                            ? 'Verifying...'
+                            : cooldownSeconds > 0
+                            ? `Wait ${cooldownSeconds}s`
+                            : 'Check Answer'}
                         </button>
                       )}
                     </div>
@@ -974,13 +1017,13 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
           </>
         )}
 
-        {error && (
+        {displayedError && (
           <div
             role="alert"
             className="flex items-start gap-2.5 p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800"
           >
             <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-[#C5192D]" aria-hidden="true" />
-            <span>{error}</span>
+            <span>{displayedError}</span>
           </div>
         )}
 
@@ -999,16 +1042,25 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
             {!immediateFeedback && answeredCount === items.length && (
               <button
                 type="button"
-                disabled={isSubmittingEnd}
+                disabled={isSubmittingEnd || isCheckingId || cooldownSeconds > 0}
                 onClick={() => void handleFinishExam()}
-                className="px-5 py-2.5 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                className="px-5 py-2.5 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
-                {isSubmittingEnd ? 'Grading...' : 'Submit All Answers'}
+                {isSubmittingEnd
+                  ? 'Grading...'
+                  : cooldownSeconds > 0
+                  ? `Wait ${cooldownSeconds}s`
+                  : 'Submit All Answers'}
               </button>
             )}
             <button
               type="button"
-              disabled={(!isCurrentAnswered && immediateFeedback) || isSubmittingEnd}
+              disabled={
+                (!isCurrentAnswered && immediateFeedback) ||
+                isSubmittingEnd ||
+                isCheckingId ||
+                (currentIndex === items.length - 1 && cooldownSeconds > 0)
+              }
               onClick={handleNextOrFinish}
               className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
             >
@@ -1017,6 +1069,8 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
                   ? 'Grading...'
                   : currentIndex < items.length - 1
                   ? 'Next Question'
+                  : cooldownSeconds > 0
+                  ? `Wait ${cooldownSeconds}s`
                   : 'Finish Exam'}
               </span>
               <ArrowRight className="w-4 h-4" aria-hidden="true" />

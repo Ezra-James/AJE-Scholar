@@ -1,8 +1,14 @@
+import { MAX_UPLOAD_MB } from '../constants/upload';
+
 export class FetchHttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  retryAfterSeconds?: number;
+  constructor(status: number, message: string, retryAfterSeconds?: number) {
     super(message);
     this.status = status;
+    if (retryAfterSeconds !== undefined) {
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
   }
 }
 
@@ -21,76 +27,75 @@ export async function safeParseJsonResponse<T>(
     }
   }
 
-  if (parsed && typeof parsed === 'object') {
-    if (!res.ok) {
-      const errMsg =
-        'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
-          ? (parsed as { error: string }).error
-          : fallbackError;
-      throw new FetchHttpError(res.status, errMsg);
+  const parsedObj =
+    parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  const serverError =
+    parsedObj && typeof parsedObj.error === 'string' && parsedObj.error.trim().length > 0
+      ? parsedObj.error.trim()
+      : null;
+
+  let retryAfterSeconds: number | undefined;
+  if (
+    parsedObj &&
+    typeof parsedObj.retryAfterSeconds === 'number' &&
+    Number.isFinite(parsedObj.retryAfterSeconds) &&
+    parsedObj.retryAfterSeconds > 0
+  ) {
+    retryAfterSeconds = Math.ceil(parsedObj.retryAfterSeconds);
+  } else {
+    const headerVal = Number(res.headers.get('Retry-After'));
+    if (Number.isFinite(headerVal) && headerVal > 0) {
+      retryAfterSeconds = Math.ceil(headerVal);
     }
-    return parsed as T;
+  }
+
+  if (res.ok) {
+    if (parsedObj) {
+      return parsedObj as T;
+    }
+    throw new FetchHttpError(res.status || 500, 'Server returned an unexpected response.');
   }
 
   if (res.status === 413) {
     throw new FetchHttpError(
       413,
-      'This PDF exceeds the 4.5 MB serverless upload limit.'
+      `This PDF is too large for the hosted version (max ${MAX_UPLOAD_MB} MB)`
     );
   }
-  if (res.status === 404) {
+
+  if (res.status === 429) {
+    const waitSec = retryAfterSeconds ?? 15;
     throw new FetchHttpError(
-      404,
-      'API endpoint not found (404). Verify that the /api routes are deployed.'
+      429,
+      serverError || 'Rate limit reached while contacting Gemini.',
+      waitSec
     );
   }
+
   if (res.status === 504) {
     throw new FetchHttpError(
       504,
-      'Server timed out while processing the PDF. Please try a shorter document.'
+      'The request timed out on the server. Please try again with a shorter PDF or fewer questions.'
     );
   }
 
-  throw new FetchHttpError(res.status || 500, fallbackError);
-}
-
-const MAX_EXTRACTED_CHARS = 340_000;
-
-export async function extractPdfTextFromFile(file: File): Promise<string> {
-  const pdfjs = await import('pdfjs-dist');
-  pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-    'pdfjs-dist/build/pdf.worker.min.mjs',
-    import.meta.url
-  ).toString();
-
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = pdfjs.getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
-
-  const pageChunks: string[] = [];
-  let totalChars = 0;
-
-  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-    const page = await pdf.getPage(pageNum);
-    const textContent = await page.getTextContent();
-    const strings: string[] = [];
-
-    for (const item of textContent.items) {
-      if (item && typeof item === 'object' && 'str' in item && typeof item.str === 'string') {
-        strings.push(item.str);
-      }
-    }
-
-    const pageText = strings.join(' ').replace(/\s+/g, ' ').trim();
-    if (pageText) {
-      const chunk = `--- Page ${pageNum} ---\n${pageText}`;
-      pageChunks.push(chunk);
-      totalChars += chunk.length;
-      if (totalChars >= MAX_EXTRACTED_CHARS) {
-        break;
-      }
-    }
+  if (res.status === 404) {
+    throw new FetchHttpError(
+      404,
+      serverError || 'API endpoint not found (404). Verify that the /api routes are deployed.'
+    );
   }
 
-  return pageChunks.join('\n\n').slice(0, MAX_EXTRACTED_CHARS).trim();
+  throw new FetchHttpError(
+    res.status || 500,
+    serverError || fallbackError,
+    retryAfterSeconds
+  );
+}
+
+export async function computeFileSha256(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
 }
