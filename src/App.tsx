@@ -56,6 +56,7 @@ export default function App() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
+  const [targetSectionId, setTargetSectionId] = useState<string | null>(null);
 
   const startCooldown = (seconds: number) => {
     const clean = Math.max(1, Math.ceil(seconds));
@@ -103,10 +104,42 @@ export default function App() {
     return data.document;
   };
 
+  const ensureOriginalSnapshot = (doc: StudyDocument): StudyDocument => {
+    if (doc.original) return doc;
+    return {
+      ...doc,
+      original: {
+        title: doc.title,
+        subjectArea: doc.subjectArea,
+        sdg4Relevance: doc.sdg4Relevance,
+        estimatedReadMinutes: doc.estimatedReadMinutes,
+        executiveSummary: doc.executiveSummary,
+        coreThesis: doc.coreThesis,
+        sections: doc.sections.map((s) => ({
+          ...s,
+          keyPoints: [...s.keyPoints],
+          examplesOrContext: [...s.examplesOrContext],
+        })),
+        glossary: doc.glossary.map((g) => ({ ...g })),
+        frameworks: doc.frameworks.map((f) => ({ ...f })),
+      },
+    };
+  };
+
   const applyAnalyzedDocument = (doc: StudyDocument) => {
-    setActiveDoc(doc);
-    setRecentDocuments((prev) => [doc, ...prev.filter((d) => d.id !== doc.id)].slice(0, 8));
+    const normalized = ensureOriginalSnapshot(doc);
+    setActiveDoc(normalized);
+    setRecentDocuments((prev) =>
+      [normalized, ...prev.filter((d) => d.id !== normalized.id)].slice(0, 8)
+    );
     setActiveView((current) => (current === 'upload' ? 'notes' : current));
+  };
+
+  const handleUpdateDocument = (updatedDoc: StudyDocument) => {
+    setActiveDoc(updatedDoc);
+    setRecentDocuments((prev) =>
+      prev.map((d) => (d.id === updatedDoc.id ? updatedDoc : d))
+    );
   };
 
   const handleUploadPdf = async (file: File) => {
@@ -176,6 +209,11 @@ export default function App() {
   const handleSelectView = (view: ActiveView) => {
     setActiveView(view);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleOpenStudySection = (sectionId?: string) => {
+    setTargetSectionId(sectionId || '__overview__');
+    setActiveView('notes');
   };
 
   const renderMissingDocumentState = (targetLabel: string) => (
@@ -275,7 +313,10 @@ export default function App() {
             <NotesView
               key={activeDoc.id}
               document={activeDoc}
+              onUpdateDocument={handleUpdateDocument}
               onGoToPractice={() => handleSelectView('practice')}
+              targetSectionId={targetSectionId}
+              onClearTargetSection={() => setTargetSectionId(null)}
             />
           ) : (
             renderMissingDocumentState('Study Notes')
@@ -289,6 +330,7 @@ export default function App() {
               cooldownSeconds={cooldownSeconds}
               onStartCooldown={startCooldown}
               onRecordAttempt={handleRecordAttempt}
+              onOpenStudySection={handleOpenStudySection}
             />
           ) : (
             renderMissingDocumentState('Practice Exam')

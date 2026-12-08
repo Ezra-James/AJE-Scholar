@@ -156,22 +156,28 @@ export function exportStudyNotesToTwoColumnPdf(doc: StudyDocument): void {
 
   // 1. Executive Summary & Core Thesis
   writeSectionHeading('OVERVIEW', 'Executive Summary');
-  writeLines(doc.executiveSummary, { fontSize: 9, lineHeight: 12.5, spaceAfter: 6 });
+  if (doc.executiveSummary.trim()) {
+    writeLines(doc.executiveSummary, { fontSize: 9, lineHeight: 12.5, spaceAfter: 6 });
+  }
 
-  ensureSpace(26);
-  writeLines(`Core Thesis: ${doc.coreThesis}`, {
-    fontSize: 8.8,
-    lineHeight: 12,
-    style: 'bold',
-    color: [15, 76, 129],
-    spaceAfter: 10,
-  });
+  if (doc.coreThesis.trim()) {
+    ensureSpace(26);
+    writeLines(`Core Thesis: ${doc.coreThesis}`, {
+      fontSize: 8.8,
+      lineHeight: 12,
+      style: 'bold',
+      color: [15, 76, 129],
+      spaceAfter: 10,
+    });
+  }
 
   // 2. Topic Sections
   doc.sections.forEach((sec, idx) => {
     const num = String(idx + 1).padStart(2, '0');
-    writeSectionHeading(`TOPIC ${num}`, sec.title);
-    writeLines(sec.summary, { fontSize: 8.8, lineHeight: 12, spaceAfter: 5 });
+    writeSectionHeading(`TOPIC ${num}`, sec.title || `Topic ${num}`);
+    if (sec.summary.trim()) {
+      writeLines(sec.summary, { fontSize: 8.8, lineHeight: 12, spaceAfter: 5 });
+    }
 
     if (sec.keyPoints.length > 0) {
       ensureSpace(14);

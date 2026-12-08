@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   XCircle,
@@ -7,7 +7,9 @@ import {
   Loader2,
   AlertCircle,
   TrendingUp,
+  TrendingDown,
   HelpCircle,
+  BookOpen,
 } from 'lucide-react';
 import type {
   DifficultyLevel,
@@ -16,14 +18,26 @@ import type {
   IdentificationCheckResult,
   StudyDocument,
   StudySessionAttempt,
+  TopicPerformanceStat,
 } from '../types/study';
 import { FetchHttpError, safeParseJsonResponse } from '../utils/pdfClient';
+import {
+  getSectionStatKey,
+  getTopicFallbackStatKey,
+  getWeakTopicsForDocument,
+  loadDocumentTopicStats,
+  matchSectionForTopic,
+  recordExamTopicStats,
+} from '../utils/topicStats';
+
+const WEAK_TOPICS_SCOPE = '__weak__';
 
 interface PracticeExamViewProps {
   document: StudyDocument;
   cooldownSeconds?: number;
   onStartCooldown?: (seconds: number) => void;
   onRecordAttempt: (attempt: StudySessionAttempt) => void;
+  onOpenStudySection?: (sectionId?: string) => void;
 }
 
 interface GradedIdentificationEntry {
@@ -76,12 +90,16 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
   cooldownSeconds = 0,
   onStartCooldown,
   onRecordAttempt,
+  onOpenStudySection,
 }) => {
   const [format, setFormat] = useState<ExamFormat>('mcq');
   const [difficulty, setDifficulty] = useState<DifficultyLevel>('medium');
   const [questionCountInput, setQuestionCountInput] = useState<string>('5');
   const [focusSectionId, setFocusSectionId] = useState<string>('');
   const [immediateFeedback, setImmediateFeedback] = useState<boolean>(true);
+  const [docTopicStats, setDocTopicStats] = useState<Record<string, TopicPerformanceStat>>(() =>
+    loadDocumentTopicStats(document.id)
+  );
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [isSubmittingEnd, setIsSubmittingEnd] = useState(false);
@@ -101,6 +119,21 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
 
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  useEffect(() => {
+    setDocTopicStats(loadDocumentTopicStats(document.id));
+  }, [document.id]);
+
+  const weakTopics = useMemo(
+    () => getWeakTopicsForDocument(document, docTopicStats),
+    [document, docTopicStats]
+  );
+
+  useEffect(() => {
+    if (focusSectionId === WEAK_TOPICS_SCOPE && weakTopics.length === 0) {
+      setFocusSectionId('');
+    }
+  }, [focusSectionId, weakTopics.length]);
 
   const isExamActive = items.length > 0 && !isSubmitted;
   const currentItem = items[currentIndex];
@@ -149,6 +182,17 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
       return;
     }
 
+    const isWeakFocus = focusSectionId === WEAK_TOPICS_SCOPE;
+    if (isWeakFocus && weakTopics.length === 0) {
+      setError('No weak topics under 60% are recorded yet. Complete an exam first or select All Topics.');
+      return;
+    }
+
+    const requestStudyDocument: StudyDocument = isWeakFocus
+      ? { ...document, sections: weakTopics.map((w) => w.section) }
+      : document;
+    const requestFocusSectionId = !isWeakFocus && focusSectionId ? focusSectionId : undefined;
+
     setIsGenerating(true);
     resetExamState();
 
@@ -157,11 +201,11 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          studyDocument: document,
+          studyDocument: requestStudyDocument,
           difficulty: targetDiff,
           format,
           count: parsedCount,
-          focusSectionId: focusSectionId || undefined,
+          focusSectionId: requestFocusSectionId,
         }),
       });
       const data = await safeParseJsonResponse<{ items?: ExamItem[] }>(
@@ -299,12 +343,19 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
       setIsSubmittingEnd(false);
     }
 
-    const score = items.reduce((sum, item) => {
-      if (item.type === 'mcq') {
-        return sum + (mcqAnswers[item.id] === item.correctIndex ? 1 : 0);
-      }
-      return sum + (updatedIdGraded[item.id]?.result.isCorrect ? 1 : 0);
-    }, 0);
+    const outcomes = items.map((item) => ({
+      item,
+      isCorrect:
+        item.type === 'mcq'
+          ? mcqAnswers[item.id] === item.correctIndex
+          : Boolean(updatedIdGraded[item.id]?.result.isCorrect),
+    }));
+    const score = outcomes.filter((o) => o.isCorrect).length;
+
+    const fallbackSectionId =
+      focusSectionId && focusSectionId !== WEAK_TOPICS_SCOPE ? focusSectionId : undefined;
+    const updatedStats = recordExamTopicStats(document, outcomes, fallbackSectionId);
+    setDocTopicStats(updatedStats);
 
     setIsSubmitted(true);
     onRecordAttempt({
@@ -454,6 +505,9 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0284C7]"
               >
                 <option value="">All Topics ({document.sections.length})</option>
+                <option value={WEAK_TOPICS_SCOPE} disabled={weakTopics.length === 0}>
+                  Focus on my weak topics ({weakTopics.length} under 60%)
+                </option>
                 {document.sections.map((sec, idx) => (
                   <option key={sec.id} value={sec.id}>
                     {idx + 1}. {sec.title}
@@ -492,6 +546,52 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
             </div>
           </div>
 
+          {/* Weak Topics Focus Toggle */}
+          <div className="pt-4 border-t border-slate-100 space-y-2">
+            <label
+              htmlFor="focus-weak-topics-checkbox"
+              className={`inline-flex items-center gap-2.5 text-sm font-medium ${
+                weakTopics.length === 0
+                  ? 'text-slate-400 cursor-not-allowed'
+                  : 'text-slate-900 cursor-pointer'
+              }`}
+            >
+              <input
+                id="focus-weak-topics-checkbox"
+                type="checkbox"
+                checked={focusSectionId === WEAK_TOPICS_SCOPE && weakTopics.length > 0}
+                disabled={weakTopics.length === 0}
+                onChange={(e) =>
+                  setFocusSectionId(e.target.checked ? WEAK_TOPICS_SCOPE : '')
+                }
+                className="w-4 h-4 rounded border-slate-300 text-[#C5192D] focus:ring-[#0284C7] disabled:opacity-50"
+              />
+              <span>Focus on my weak topics</span>
+              <span className="text-xs font-normal text-slate-500">
+                · Targets topics under 60% accuracy
+              </span>
+            </label>
+
+            {weakTopics.length > 0 ? (
+              <p className="text-xs text-slate-600 leading-relaxed pl-6.5">
+                Under 60% right now:{' '}
+                <span className="text-slate-800 font-medium">
+                  {weakTopics
+                    .map(
+                      (w) =>
+                        `${w.section.title} (${w.right}/${w.right + w.wrong} · ${w.accuracyPct}%)`
+                    )
+                    .join(' · ')}
+                </span>
+              </p>
+            ) : (
+              <p className="text-xs text-slate-500 pl-6.5">
+                No weak topics under 60% recorded yet for this document. Topic scores save
+                automatically after each completed exam.
+              </p>
+            )}
+          </div>
+
           {displayedError && (
             <div
               role="alert"
@@ -505,7 +605,12 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-100">
             <p className="text-xs text-slate-500 tabular-nums">
               {FORMAT_META[format].label} · {DIFFICULTY_META[difficulty].label} tier ·{' '}
-              {isCountValid ? `${parsedCount} questions` : 'Enter 1–30 questions'}
+              {focusSectionId === WEAK_TOPICS_SCOPE
+                ? `Weak topics (${weakTopics.length})`
+                : focusSectionId
+                ? '1 focused topic'
+                : `All topics (${document.sections.length})`}{' '}
+              · {isCountValid ? `${parsedCount} questions` : 'Enter 1–30 questions'}
             </p>
             <button
               type="button"
@@ -541,14 +646,67 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
       }
       return sum + (idGraded[item.id]?.result.isCorrect ? 1 : 0);
     }, 0);
-    const pct = Math.round((score / items.length) * 100);
+    const ratio = items.length > 0 ? score / items.length : 0;
+    const pct = Math.round(ratio * 100);
+    const isGoUp = ratio >= 0.8;
+    const isGoDown = ratio < 0.4;
+
     const nextTier: DifficultyLevel | null =
       difficulty === 'normal' ? 'medium' : difficulty === 'medium' ? 'hard' : null;
+    const prevTier: DifficultyLevel | null =
+      difficulty === 'hard' ? 'medium' : difficulty === 'medium' ? 'normal' : null;
+
     const missedItems = items.filter((item) =>
       item.type === 'mcq'
         ? mcqAnswers[item.id] !== item.correctIndex
         : !idGraded[item.id]?.result.isCorrect
     );
+
+    const fallbackSectionId =
+      focusSectionId && focusSectionId !== WEAK_TOPICS_SCOPE ? focusSectionId : undefined;
+
+    const missedTopicsMap = new Map<
+      string,
+      {
+        key: string;
+        sectionId?: string;
+        sectionNumber?: number;
+        title: string;
+        missedCount: number;
+        savedRight?: number;
+        savedWrong?: number;
+      }
+    >();
+
+    for (const item of missedItems) {
+      const matchedSection = matchSectionForTopic(
+        item.topicTitle,
+        document.sections,
+        fallbackSectionId
+      );
+      const key = matchedSection
+        ? getSectionStatKey(matchedSection.id)
+        : getTopicFallbackStatKey(item.topicTitle);
+      const existing = missedTopicsMap.get(key);
+      if (existing) {
+        existing.missedCount += 1;
+      } else {
+        const stat = docTopicStats[key];
+        const secIndex = matchedSection
+          ? document.sections.findIndex((s) => s.id === matchedSection.id)
+          : -1;
+        missedTopicsMap.set(key, {
+          key,
+          sectionId: matchedSection?.id,
+          sectionNumber: secIndex >= 0 ? secIndex + 1 : undefined,
+          title: matchedSection?.title ?? item.topicTitle,
+          missedCount: 1,
+          savedRight: stat?.right,
+          savedWrong: stat?.wrong,
+        });
+      }
+    }
+    const missedTopicsList = Array.from(missedTopicsMap.values());
 
     return (
       <div className="max-w-[1000px] mx-auto px-4 sm:px-8 py-10 space-y-8">
@@ -583,23 +741,154 @@ export const PracticeExamView: React.FC<PracticeExamViewProps> = ({
                   <span>Retry {missedItems.length} Missed</span>
                 </button>
               )}
-              {nextTier && (
-                <button
-                  type="button"
-                  disabled={isGenerating || cooldownSeconds > 0}
-                  onClick={() => handleGenerate(nextTier)}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-[#C5192D] hover:bg-[#A61324] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <TrendingUp className="w-4 h-4" aria-hidden="true" />
-                  <span>
-                    {cooldownSeconds > 0
-                      ? `Wait ${cooldownSeconds}s`
-                      : `Escalate to ${DIFFICULTY_META[nextTier].label}`}
-                  </span>
-                </button>
+              {isGoDown ? (
+                prevTier ? (
+                  <button
+                    type="button"
+                    disabled={isGenerating || cooldownSeconds > 0}
+                    onClick={() => handleGenerate(prevTier)}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <TrendingDown className="w-4 h-4" aria-hidden="true" />
+                    <span>
+                      {cooldownSeconds > 0
+                        ? `Wait ${cooldownSeconds}s`
+                        : `Go down to ${DIFFICULTY_META[prevTier].label}`}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onOpenStudySection?.(missedTopicsList[0]?.sectionId)}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <BookOpen className="w-4 h-4" aria-hidden="true" />
+                    <span>Review Study Notes</span>
+                  </button>
+                )
+              ) : (
+                nextTier && (
+                  <button
+                    type="button"
+                    disabled={isGenerating || cooldownSeconds > 0}
+                    onClick={() => handleGenerate(nextTier)}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-[#C5192D] hover:bg-[#A61324] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <TrendingUp className="w-4 h-4" aria-hidden="true" />
+                    <span>
+                      {cooldownSeconds > 0
+                        ? `Wait ${cooldownSeconds}s`
+                        : isGoUp
+                        ? `Go up to ${DIFFICULTY_META[nextTier].label}`
+                        : `Escalate to ${DIFFICULTY_META[nextTier].label}`}
+                    </span>
+                  </button>
+                )
               )}
             </div>
           </div>
+
+          {/* Tier Recommendation Callout */}
+          <div
+            className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              isGoUp
+                ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
+                : isGoDown
+                ? 'bg-amber-50/70 border-amber-200 text-amber-950'
+                : 'bg-slate-50 border-slate-200 text-slate-800'
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              {isGoUp ? (
+                <TrendingUp className="w-4 h-4 mt-0.5 shrink-0 text-emerald-700" aria-hidden="true" />
+              ) : isGoDown ? (
+                <TrendingDown className="w-4 h-4 mt-0.5 shrink-0 text-amber-700" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0 text-[#0F4C81]" aria-hidden="true" />
+              )}
+              <div className="space-y-0.5">
+                <p className="text-sm font-semibold">
+                  {isGoUp
+                    ? nextTier
+                      ? `Recommended: Go up a tier to ${DIFFICULTY_META[nextTier].label}`
+                      : `Strong mastery at ${DIFFICULTY_META[difficulty].label} tier`
+                    : isGoDown
+                    ? prevTier
+                      ? `Recommended: Go down a tier to ${DIFFICULTY_META[prevTier].label}`
+                      : 'Recommended: Review Study Notes before retrying Normal tier'
+                    : `Recommended: Stay at ${DIFFICULTY_META[difficulty].label} tier`}
+                </p>
+                <p className="text-xs opacity-85">
+                  {isGoUp
+                    ? nextTier
+                      ? `You scored ${pct}% (80% or higher), showing strong command of ${DIFFICULTY_META[difficulty].label} concepts.`
+                      : `You scored ${pct}% (80% or higher) at the highest difficulty tier.`
+                    : isGoDown
+                    ? prevTier
+                      ? `You scored ${pct}% (under 40%). Stepping down to ${DIFFICULTY_META[prevTier].label} will help rebuild core foundations.`
+                      : `You scored ${pct}% (under 40%). Revisit the missed sections in Study Notes, then try again.`
+                    : `You scored ${pct}%. Aim for 80% or higher to move up a tier, or review any missed topics below.`}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Missed Topics with Study Notes Links */}
+          {missedTopicsList.length > 0 && (
+            <div className="space-y-3 pt-1">
+              <div className="flex items-baseline justify-between gap-4">
+                <h2 className="font-display text-base font-semibold text-slate-950">
+                  Topics Missed ({missedTopicsList.length})
+                </h2>
+                <span className="text-xs text-slate-500">
+                  Jump directly to the section in Study Notes to review
+                </span>
+              </div>
+
+              <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl bg-slate-50/40">
+                {missedTopicsList.map((entry) => {
+                  const totalSaved = (entry.savedRight ?? 0) + (entry.savedWrong ?? 0);
+                  const savedPct =
+                    totalSaved > 0
+                      ? Math.round(((entry.savedRight ?? 0) / totalSaved) * 100)
+                      : null;
+
+                  return (
+                    <div
+                      key={entry.key}
+                      className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 truncate">
+                          {entry.sectionNumber !== undefined && (
+                            <span className="font-mono text-xs text-slate-400 mr-2 tabular-nums">
+                              {String(entry.sectionNumber).padStart(2, '0')}
+                            </span>
+                          )}
+                          {entry.title}
+                        </p>
+                        <p className="text-xs text-slate-500 tabular-nums">
+                          {entry.missedCount} missed in this exam
+                          {savedPct !== null &&
+                            ` · Overall accuracy: ${entry.savedRight}/${totalSaved} (${savedPct}%)`}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => onOpenStudySection?.(entry.sectionId)}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F4C81] hover:text-[#0284C7] hover:underline whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+                      >
+                        <BookOpen className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Open in Study Notes</span>
+                        <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="space-y-5">
             {items.map((item, idx) => {

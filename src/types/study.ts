@@ -23,6 +23,25 @@ export interface FormulaOrFramework {
   explanation: string;
 }
 
+export interface FlashcardItem {
+  id: string;
+  front: string;
+  back: string;
+  meta?: string;
+}
+
+export interface StudyDocumentOriginal {
+  title: string;
+  subjectArea: string;
+  sdg4Relevance: string;
+  estimatedReadMinutes: number;
+  executiveSummary: string;
+  coreThesis: string;
+  sections: StudyNoteSection[];
+  glossary: GlossaryTerm[];
+  frameworks: FormulaOrFramework[];
+}
+
 export interface StudyDocument {
   id: string;
   fileName: string;
@@ -36,6 +55,8 @@ export interface StudyDocument {
   sections: StudyNoteSection[];
   glossary: GlossaryTerm[];
   frameworks: FormulaOrFramework[];
+  flashcards?: FlashcardItem[];
+  original?: StudyDocumentOriginal;
   createdAt: string;
 }
 
@@ -82,3 +103,12 @@ export interface StudySessionAttempt {
   total: number;
   timestamp: string;
 }
+
+export interface TopicPerformanceStat {
+  sectionId?: string;
+  topicTitle: string;
+  right: number;
+  wrong: number;
+  updatedAt: string;
+}
+
